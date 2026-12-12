@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import threading
 import time
@@ -229,6 +230,13 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def main() -> None:
+    # 服务进程日志: 桌面启动器把本进程 stdout/stderr 重定向到 output/desktop_backend.log, 而
+    # uvicorn 只配置它自己的 logger——根 logger 没有 handler 时, 模块内 logger.info(如"分红缓存
+    # 刷新: … (Ns)")被直接丢弃, warning 经 lastResort 输出且无时间戳与来源
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+    )
     parser = argparse.ArgumentParser(description="启动申万行业研究台本地 Web 服务")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9010)

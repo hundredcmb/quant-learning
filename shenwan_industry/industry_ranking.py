@@ -1093,12 +1093,49 @@ def daily_dividend_yield(
     return levels_by_kind, {**stats, "pool_no_value": pool_no_value, "pool_no_mv": pool_no_mv}
 
 
+class RefreshStatus:
+    """后台缓存刷新的子进度暂存(刷新线程写、等待它的 worker 线程读; 自带锁)
+
+    值为 (stage, done, total, note) 四元组, None = 尚无进度(签名同 dividend_data.RefreshProgress,
+    可直接把 set 作为 on_progress 传入)。只暂存不回调: 进度回调始终由 worker 线程在等待循环里
+    发出(compute_fin_metric_suite 股息率阶段), 后台线程不碰任务进度——否则会与主线各阶段的
+    百分比互相覆盖
+    """
+
+    __slots__ = ("_lock", "_cur")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cur: tuple[str, int, int, str] | None = None
+
+    def set(self, stage: str, done: int, total: int, note: str = "") -> None:
+        with self._lock:
+            self._cur = (stage, done, total, note)
+
+    def get(self) -> tuple[str, int, int, str] | None:
+        with self._lock:
+            return self._cur
+
+
+def _refresh_progress_text(stage: str, done: int, total: int, note: str) -> str:
+    """分红缓存刷新子进度文案(Web 进度条说明行): 首刷一次性 / 增量探测 / 增量重拉"""
+    if stage == "rebuild":
+        return f"分红缓存首刷(一次性): {done}/{total} 只"
+    if stage == "probe":
+        return f"补分红缓存 {note}: 探测 {done}/{total} 次"
+    return f"补分红缓存 {note}: 重拉 {done}/{total} 只"
+
+
 def start_metric_prefetch(
     market_data: MarketDataProvider,
     date: datetime,
     universe: set[str],
     cancel_check: CancelCheck | None = None,
-) -> tuple[threading.Thread, dict[str, float], threading.Thread, list[Exception]]:
+    div_status: RefreshStatus | None = None,
+) -> tuple[
+    threading.Thread, dict[str, float], threading.Thread, list[Exception],
+    threading.Thread, list[Exception],
+]:
     """启动财务/分红/股本台阶后台预热(单日榜与区间链式榜共用, 调用方在编排最开始调用)
 
     fina 三池(含增长基期 D-1年 串行补拉)、dividend 缓存刷新、股本台阶缓存刷新各一线程、
@@ -1107,6 +1144,8 @@ def start_metric_prefetch(
     分红线程, 分红异常转存列表, 台阶线程, 台阶异常转存列表)——分红/台阶线程异常不直接抛
     (存列表, 由 suite 的股息率阶段 join 处理: 分红异常重抛走股息率整列降级, 台阶异常仅
     est_bb 口径降级、est/static 不连坐)
+    div_status: 可选 RefreshStatus——分红刷新的子进度(探测/重拉)由刷新线程写入, 传给
+    compute_fin_metric_suite 后在等待期间透出到进度条; 不传则行为同前(裸 join)
     """
     fina_wall: dict[str, float] = {}
     div_exc: list[Exception] = []
@@ -1120,7 +1159,11 @@ def start_metric_prefetch(
     def _warm_dividend() -> None:
         _w0 = time.perf_counter()
         try:
-            action = market_data.dividend_history.ensure_refresh(universe, cancel_check=cancel_check)
+            action = market_data.dividend_history.ensure_refresh(
+                universe,
+                cancel_check=cancel_check,
+                on_progress=None if div_status is None else div_status.set,
+            )
             logger.info(f"分红缓存刷新: {action} ({time.perf_counter() - _w0:.1f}s)")
         except Exception as err:  # noqa: BLE001 - 线程异常转存, suite 的股息率阶段重抛
             div_exc.append(err)
@@ -1164,6 +1207,7 @@ def compute_fin_metric_suite(
     progress_base: float = 93.5,
     progress_step: float = 0.3,
     sample_sets: dict[str, set[str] | None] | None = None,
+    div_status: RefreshStatus | None = None,
 ) -> dict[str, Any]:
     """单日时点财务指标全套一次算出(PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率双口径)
 
@@ -1180,6 +1224,9 @@ def compute_fin_metric_suite(
     notify(percent, message, phase): 进度回调(按指标段通知一次、不逐档重复);
     progress_base/progress_step 控制刻度(单日 93.5/0.3, 区间链式 97.0/0.08——11 个指标段
     不越过"计算完成"刻度)。
+    div_status: 可选 RefreshStatus——股息率阶段等待分红缓存刷新线程期间, 把刷新线程写入的
+    子进度(探测 x/N 次、重拉 y/M 只)按当前刻度透出为进度文案(进度值/阶段名不变); 刷新耗时与
+    停用窗口长度成正比(长期停用后首查可达数分钟), 不传则等待期间无进度(同前)
     """
     def _notify_stage(mode: float, message: str) -> None:
         if notify is not None:
@@ -1190,6 +1237,19 @@ def compute_fin_metric_suite(
             fina_thread.join()
         if timings is not None and "fina_fetch" not in timings and fina_wall and "secs" in fina_wall:
             timings["fina_fetch"] = fina_wall["secs"]
+
+    def _wait_dividend_refresh(thread: threading.Thread) -> None:
+        """等分红缓存刷新线程结束: 刷新线程只写 div_status, 这里每 0.5s 读一次并按当前刻度
+        上报文案(_mode = 股息率段刻度)——进度回调始终由 worker 线程发出。线程已结束(缓存
+        已最新等快路径)或未提供 div_status 时等价于裸 join, 零行为变化"""
+        if div_status is None or not thread.is_alive():
+            thread.join()
+            return
+        while thread.is_alive():
+            current = div_status.get()
+            if current is not None:
+                _notify_stage(_mode, _refresh_progress_text(*current))
+            thread.join(timeout=0.5)
 
     multi = sample_sets is not None
     keys: list = list(sample_sets) if multi else [None]
@@ -1312,7 +1372,8 @@ def compute_fin_metric_suite(
         try:
             _join_fina()
             if dividend_thread is not None:
-                dividend_thread.join()
+                # 等待期间透出刷新子进度(长期停用后首查可达数分钟, 见 _wait_dividend_refresh)
+                _wait_dividend_refresh(dividend_thread)
             if div_exc:
                 raise div_exc[0]
             if share_thread is not None:
@@ -1410,8 +1471,10 @@ def run_daily_ranking(
     # ~3.1s——早启动才能整体藏进 行情+市值+涨幅计算 ~3.3s 的窗口内) + dividend 缓存刷新
     # (首次运行需全市场逐股首刷 ~12 分钟一次性, 日常增量秒级); PE/PB/增长阶段 join 命中预热
     # 缓存; 线程失败在 join 处抛出、走既有"指标降级告警"路径
+    # 分红刷新子进度暂存: 仅在有进度回调时创建, 传给预热与指标套件, 在股息率阶段等待期间透出
+    div_status = RefreshStatus() if progress_callback is not None else None
     fina_thread, fina_wall, dividend_thread, div_exc, share_thread, _share_exc = start_metric_prefetch(
-        market_data, date, set(tree.all_member_codes), cancel_check=cancel_check
+        market_data, date, set(tree.all_member_codes), cancel_check=cancel_check, div_status=div_status
     )
 
     _notify(8.0, "拉取日线行情", "拉取日线行情")
@@ -1537,6 +1600,7 @@ def run_daily_ranking(
         progress_base=93.5,
         progress_step=0.3,
         sample_sets=sample_pools,
+        div_status=div_status,
     )
 
     if multi_sample:
@@ -1967,10 +2031,14 @@ def rank_range_chain(
     fina_wall: dict[str, float] | None = None
     dividend_thread: threading.Thread | None = None
     div_exc: list[Exception] | None = None
+    div_status: RefreshStatus | None = None
     if valuation_out is not None:
         last_day_dt = datetime.strptime(trading_days[-1], "%Y%m%d")
+        # 分红刷新子进度暂存(同 run_daily_ranking): 仅在有进度回调时创建
+        div_status = RefreshStatus() if progress_callback is not None else None
         fina_thread, fina_wall, dividend_thread, div_exc, share_thread, _share_exc = start_metric_prefetch(
-            market_data, last_day_dt, set(tree.all_member_codes), cancel_check=cancel_check
+            market_data, last_day_dt, set(tree.all_member_codes),
+            cancel_check=cancel_check, div_status=div_status,
         )
 
     # 样本空间(多样本档一次全算, Web 用): 各档月度快照段, 快照拉取失败降级为仅全 A 档
@@ -2232,6 +2300,7 @@ def rank_range_chain(
                 progress_base=97.0,
                 progress_step=0.08,
                 sample_sets=end_pools,
+                div_status=div_status,
             )
         )
 

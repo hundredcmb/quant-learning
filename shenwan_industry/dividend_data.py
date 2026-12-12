@@ -10,6 +10,11 @@
   ann_date 被数据商回填为预案日(茅台 FY2024 实施行 ann_date=20250403=预案日), 仅扫
   ann_date 会漏新落地实施; 仅扫 ex_date 会漏纯预案公告; 探测与单股拉取均 offset/limit
   分页循环(实测单日峰值约 3000 行单页即回, 分页为极端披露日防御)
+- 刷新开销与停用窗口长度成正比: 探测次数 = 窗口日历日数 + 窗口交易日数, 重拉只数 = 窗口内
+  有公告/除息的股票数(9~12 月中期分红密集; 103 天窗口实测探测 171 次 + 重拉 1159 只, 约
+  1330 次请求; 日常连续使用窗口仅 1~3 天, 秒级完成)。探测与整股重拉共用同一线程池并发
+  (FILL_WORKERS, 请求开始时刻由节流器平摊); ensure_refresh 的 on_progress 逐项上报子进度,
+  Web 进度条在等待期间透出(见 industry_ranking.compute_fin_metric_suite)
 - 股息率(列名"股息率")双口径, 规则栈与接口实测见 docs/financial_indicators.md 第 7 节:
   * **财年归属**: 每个分红事件按 end_date(分红年度)年份前缀归属财年——1231=年度、0630=中期、
     0930=三季度、0331=一季度、非报告期日期=特别分红(计入财年总额、不触发锚切换);
@@ -53,6 +58,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 import pandas as pd
 
@@ -74,7 +80,7 @@ FALLBACK_MONTH_DAY = "0731"
 # payout>100% 的异常锚(实测五粮液 FY2025 payout 223.5%: 分红 200 亿/归母 89.5 亿), 直接外推
 # 会得出比公司实付还高的荒谬估算; 封顶后估算回到"利润的 95% 折算"的保守上界
 EST_PAYOUT_CAP = 0.95
-# 首刷/增量重拉的并发线程数(请求开始时刻由节流器统一平摊, 与 fina 池同模式)
+# 首刷/增量重拉/增量探测共用的并发线程数(请求开始时刻由节流器统一平摊, 与 fina 池同模式)
 FILL_WORKERS = 8
 # dividend 接口单页行数(单股全历史与按日探测共用, offset/limit 分页循环直到不足一页):
 # 实测单日公告峰值约 3000 行(全阶段口径, 缓存三态约占 30%)单页即回, 分页仅防御极端披露日
@@ -82,6 +88,11 @@ DIV_FETCH_BATCH = 9999
 # dividend 接口单股拉取字段: base_share 为实施/预案行基准股本(万股, 总额法分子必需;
 # 非默认显示字段须显式请求)
 DIV_FIELDS = "end_date,ann_date,div_proc,ex_date,cash_div,cash_div_tax,base_share"
+
+# 刷新子进度回调: (stage, done, total, note)——stage ∈ "rebuild"(全量首刷, 逐股) / "probe"
+# (增量逐日探测, 逐日) / "pull"(增量整股重拉, 逐股); done/total = 累计完成数/总数;
+# note = 窗口说明(如 "窗口20260901~20261212", 首刷为空串)
+RefreshProgress = Callable[[str, int, int, str], None]
 
 
 def _amt_of(row) -> float | None:
@@ -190,8 +201,32 @@ class DividendHistory:
                 return events
             offset += len(df)
 
-    def _pull_stocks(self, ts_codes: list[str], today_str: str, cancel_check=None) -> int:
-        """线程池并发整股重拉(请求速率由节流器平摊), 返回更新只数; 单股失败即抛不静默丢股"""
+    def _probe_day(self, probe_key: str, day: str, cancel_check=None) -> set[str]:
+        """单日探测: 全市场当日公告(ann_date)/除息(ex_date)行, offset/limit 分页循环(单日
+        峰值约 3000 行单页即回), 返回受影响 ts_code 集合; 任一页失败即抛(由调用方中止刷新)"""
+        codes: set[str] = set()
+        if cancel_check is not None:
+            cancel_check()
+        offset = 0
+        while True:
+            self._provider._acquire_rate_slot("dividend")
+            df = self._provider.pro.dividend(
+                **{probe_key: day, "offset": offset, "limit": DIV_FETCH_BATCH}
+            )
+            if df is not None and not df.empty:
+                codes.update(df["ts_code"].astype(str))
+            if df is None or len(df) < DIV_FETCH_BATCH:
+                return codes
+            offset += len(df)
+
+    def _pull_stocks(
+        self, ts_codes: list[str], today_str: str, cancel_check=None,
+        on_progress: RefreshProgress | None = None, stage: str = "pull", note: str = "",
+    ) -> int:
+        """线程池并发整股重拉(请求速率由节流器平摊), 返回更新只数; 单股失败即抛不静默丢股
+
+        on_progress: 可选子进度回调, 每完成一只上报一次 (stage, 已完成只数, 总只数, note)
+        """
         done = 0
         stocks = self._stocks
 
@@ -208,10 +243,16 @@ class DividendHistory:
             for future in as_completed(futures):
                 future.result()
                 done += 1
+                if on_progress is not None:
+                    on_progress(stage, done, len(ts_codes), note)
         return done
 
     def ensure_refresh(
-        self, universe: set[str], force_full: bool = False, cancel_check=None
+        self,
+        universe: set[str],
+        force_full: bool = False,
+        cancel_check=None,
+        on_progress: RefreshProgress | None = None,
     ) -> str:
         """确保缓存新鲜, 幂等加锁: 全量重建 / 增量(双通道探测 + 新成分补拉)
 
@@ -219,12 +260,15 @@ class DividendHistory:
         探测发现的集合外股票忽略(不进榜单不浪费缓存)。cancel_check: 协作式取消回调
         (首刷约 12 分钟, 逐股/逐日检查点抛出)。返回动作说明("full-rebuild N只"/
         "incremental ..."/"up-to-date")。
+        on_progress: 可选子进度回调 (stage, done, total, note), 见 RefreshProgress——全量首刷
+        报 "rebuild"(逐股), 增量报 "probe"(逐日探测)后 "pull"(逐股重拉); 不传则不上报。
         - **全量重建**(force_full / 无缓存 / last_refresh 缺失无法定增量窗口):
           **重拉 universe 全部股票**(已有数据整股覆盖, --full 语义=忽略现有缓存;
           若只补缺失会把 last_refresh 推到 today 而**跳过增量窗口**, 旧股票新事件漏拉)
         - **增量**: (last_refresh, today] 窗口——ann_date 按日历日逐日(公告可有周六),
-          ex_date 按交易日逐日(除权除息日必为交易日); 探测受影响股票 ∪ **缓存未覆盖的
-          新成分**(新上市股票首份分红公告前不在任何探测通道内, 主动补齐覆盖)
+          ex_date 按交易日逐日(除权除息日必为交易日), 两通道全部日期经线程池并发探测
+          (并集与完成顺序无关); 探测受影响股票 ∪ **缓存未覆盖的新成分**(新上市股票首份
+          分红公告前不在任何探测通道内, 主动补齐覆盖)
         异常语义: 失败向上抛(由调用方告警降级), 此时内存中已更新的股票保留、last_refresh
         不推进(下次运行重试同窗口)
         """
@@ -235,7 +279,10 @@ class DividendHistory:
             if force_full or not self._stocks or not self.last_refresh:
                 self._stocks = {}  # 忽略现有缓存(手动 --full/结构升级/窗口起点缺失)
                 if universe:
-                    self._pull_stocks(sorted(universe), today_str, cancel_check)
+                    self._pull_stocks(
+                        sorted(universe), today_str, cancel_check,
+                        on_progress=on_progress, stage="rebuild", note="",
+                    )
                 self.last_refresh = today_str
                 self._save()
                 return f"full-rebuild {len(universe)}只"
@@ -250,26 +297,38 @@ class DividendHistory:
                 ann_days.append(d.strftime("%Y%m%d"))
                 d += timedelta(days=1)
             ex_days = list(self._provider.get_trading_days(start_day, today_str))
+            window_note = f"窗口{start_day}~{today_str}"
+            probe_tasks = [("ann_date", day) for day in ann_days] + [
+                ("ex_date", day) for day in ex_days
+            ]
             affected: set[str] = set()
-            for probe_key, days in (("ann_date", ann_days), ("ex_date", ex_days)):
-                for day in days:
-                    if cancel_check is not None:
-                        cancel_check()
-                    offset = 0
-                    while True:
-                        self._provider._acquire_rate_slot("dividend")
-                        df = self._provider.pro.dividend(
-                            **{probe_key: day, "offset": offset, "limit": DIV_FETCH_BATCH}
-                        )
-                        if df is not None and not df.empty:
-                            affected.update(df["ts_code"].astype(str))
-                        if df is None or len(df) < DIV_FETCH_BATCH:
-                            break
-                        offset += len(df)
+            # 逐日探测线程池并发: 串行探测的节奏受单次往返延迟约束(公告日通道实测约 0.69s/次、
+            # 吞吐仅约 1.4 次/秒), 并发后由节流器的同接口发射节奏决定; affected 为各日并集,
+            # 与完成顺序无关, 结果同原串行循环。任一探测失败: 取消未开始的任务后原样抛出
+            # (首个失败即中止、不落盘、last_refresh 不推进, 下次运行重试同窗口)
+            with ThreadPoolExecutor(max_workers=FILL_WORKERS) as executor:
+                futures = [
+                    executor.submit(self._probe_day, probe_key, day, cancel_check)
+                    for probe_key, day in probe_tasks
+                ]
+                done = 0
+                try:
+                    for future in as_completed(futures):
+                        affected.update(future.result())
+                        done += 1
+                        if on_progress is not None:
+                            on_progress("probe", done, len(probe_tasks), window_note)
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
             new_codes = universe - set(self._stocks)
             hit = sorted((affected & universe) | new_codes)
             if hit:
-                self._pull_stocks(hit, today_str, cancel_check)
+                self._pull_stocks(
+                    hit, today_str, cancel_check,
+                    on_progress=on_progress, stage="pull", note=window_note,
+                )
             self.last_refresh = today_str
             self._save()
             return (

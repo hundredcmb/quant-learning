@@ -713,7 +713,8 @@ def _run_daily(
         six_by_key = {"full": (ew, ew_reinvest, fw, fw_reinvest, tw, tw_reinvest)}
         valuation_by_key = {"full": valuation}
 
-    progress(95.0, "整理结果", "整理结果")
+    # 98.0 落在指标套件末刻度(96.5)与完成(100)之间: 原值 95.0 会低于套件已上报的刻度, 进度条回退
+    progress(98.0, "整理结果", "整理结果")
     pct_map = provider.get_ts_code_to_pct_chg(rank_date)
     close_map = provider.get_ts_code_to_close(rank_date)
     free_map = provider.get_ts_code_to_free_mv(rank_date)
