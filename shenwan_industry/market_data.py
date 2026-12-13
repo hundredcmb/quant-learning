@@ -441,7 +441,7 @@ class MarketDataProvider:
         self._share_change_history: ShareChangeHistory | None = None  # 股本台阶事件持久缓存(惰性单例, 文件落盘)
         self._repurchase_history: RepurchaseHistory | None = None  # 回购公告持久缓存(惰性单例, 台阶 vol 交叉验证用)
         self._ttm_window_cache: dict[datetime, tuple[dict[str, tuple[str, str]], dict[str, int]]] = {}  # 计算日 -> ({ts_code: (左开端, 右闭端)}, 统计)——每股归母TTM覆盖窗口(注销分量窗口用)
-        self._bb_amount_cache: dict[datetime, tuple[dict[str, float], dict[str, int]]] = {}  # 计算日 -> (TTM窗口注销金额万元, 统计)——est_bb 口径分子
+        self._bb_amount_cache: dict[datetime, tuple[dict[str, float], dict[str, int]]] = {}  # 计算日 -> (TTM窗口注销金额万元, 统计)——est_bb/static_bb 两口径共用分子
         self._index_weight_month_cache: dict[tuple[str, str], dict[str, set[str]]] = {}  # (index_code, YYYYMM) -> {快照日: 样本集}——样本空间月度快照缓存
         self._daily_basic_rows_cache: dict[datetime, dict[str, dict[str, float | None]]] = {}  # 日期 -> daily_basic 全市场原始行 {ts_code: {close,total_mv,free_share,float_share,total_share}}(三级查找的行缓存, 派生 free/total/total_share 三缓存由 _apply_daily_basic_rows 生成; 供 share_change 台阶快照共用)
         self._market_store: MarketStore | None = None  # SQLite 行情持久层单例(惰性, market_store 属性)
@@ -1899,7 +1899,8 @@ class MarketDataProvider:
 
         缓存文件 data/share_change_events.json 跨进程复用; 快照拉取走 daily_basic 独立节流锁
         (与市值同接口、请求排队不冲突), 与行情/财务/分红可并行(见 run_daily_ranking 的
-        台阶外预热线程); 供"TTM估算股息+注销率"的注销分量(share_change_data 台阶法)
+        台阶外预热线程); 供"TTM估算股息+注销率"(est_bb)与"静态股息+注销率"(static_bb)共用的
+        注销分量(share_change_data 台阶法)
         """
         if self._share_change_history is None:
             self._share_change_history = ShareChangeHistory(self)
@@ -1911,7 +1912,7 @@ class MarketDataProvider:
 
         供注销台阶的 vol 交叉验证(对赌 1 元/0 元注销识别, share_change_data.
         _find_zero_price_buyback); 刷新走 repurchase 独立节流锁, 与台阶刷新同线程串行
-        (预热线程); 未就绪时交叉验证跳过、不降级 est_bb
+        (预热线程); 未就绪时交叉验证跳过、不降级 est_bb/static_bb
         """
         if self._repurchase_history is None:
             self._repurchase_history = RepurchaseHistory(self)
@@ -1958,12 +1959,13 @@ class MarketDataProvider:
     def get_ts_code_to_buyback_amount(
         self, date: datetime
     ) -> tuple[dict[str, float], dict[str, int]]:
-        """获取各股票 TTM 窗口内的回购注销金额(万元): (amount_map, stats)——est_bb 口径分子
+        """获取各股票 TTM 窗口内的回购注销金额(万元): (amount_map, stats)——est_bb/static_bb 两口径共用的分子
 
         委托 share_change_data.compute_buyback_amount(台阶法/窗口/对冲剔除见其 docstring 与
-        docs/financial_indicators.md 第 7.5 节): 窗口 = 该股归母 TTM 覆盖时段(零新增请求),
+        docs/financial_indicators.md 第 7.6 节): 窗口 = 该股归母 TTM 覆盖时段(零新增请求),
         金额 = Σ(负台阶量 × 台阶日收盘); 含 0.0(窗口内无注销是数值), 无 TTM 窗口(无财报)
-        的股票不产出。结果按计算日缓存; 依赖台阶缓存已刷新(编排的台阶预热线程保证)
+        的股票不产出金额(合并口径侧按 0 计)。static_bb 复用同一份金额、注销窗口未对齐静态口径
+        的锚财年(取舍见第 7.7 节)。结果按计算日缓存; 依赖台阶缓存已刷新(编排的台阶预热线程保证)
         """
         cached = self._bb_amount_cache.get(date)
         if cached is not None:

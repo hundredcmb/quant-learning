@@ -16,7 +16,7 @@ const state = {
   sampleSpace: "full", // 样本空间: full=全A(默认) / csi1800=中证1800(800+1000) / csi800=中证800, 三档一次全算、前端即时切换
   profitBasis: "attr_ttm", // 净利润口径: attr_ttm=归母-TTM(默认) / attr_dynamic=归母-动态 / deduct_ttm=扣非-TTM / deduct_dynamic=扣非-动态, 后端一次算四口径、此处仅切换显示(列头固定"PE"/"净利润同比")
   roeAlgo: "waa", // ROE算法: waa=加权平均(当前唯一档), 字段名带算法段 roe_waa_{basis}, ROE 分子随"净利润口径"联动
-  divBasis: "est", // 回报率口径: est=TTM估算股息率(默认) / est_bb=TTM估算股息+注销率(台阶法注销分量, 缓存未就绪时该口径无值) / static=静态股息率, 字段 div_{basis}
+  divBasis: "est", // 股东回报率口径: est=TTM估算股息率(默认) / static=静态股息率 / est_bb=TTM估算股息+注销率 / static_bb=静态股息+注销率(两个合并口径共用同一份台阶法注销分量, 台阶缓存未就绪时该两口径无值), 字段 div_{basis}
   jobId: null,
   pollTimer: null,
   result: null,
@@ -284,7 +284,7 @@ function setMode() {
   const isDaily = state.mode === "daily";
   $("#daily-field").classList.toggle("hidden", !isDaily);
   $$(".range-field").forEach((el) => el.classList.toggle("hidden", isDaily));
-  // 净利润口径/ROE算法/回报率口径: 单日与区间榜均有财务指标列(区间=末交易日时点值); PE/PB/ROE/回报率/
+  // 净利润口径/ROE算法/股东回报率口径: 单日与区间榜均有财务指标列(区间=末交易日时点值); PE/PB/ROE/回报率/
   // 净利润同比均随加权方式切换市值口径(等权显示"—", 同比 2026-08-30 起加入此列)
 }
 
@@ -466,7 +466,7 @@ function renderMainTable() {
     pb: pbField ? row[pbField] : undefined,
     growth: mvKind ? row[`profit_growth_${state.profitBasis}_${mvKind}`] : undefined, // 净利润同比随"净利润口径"下拉 + 加权方式双口径(2026-08-30: float=分摊/total=全值, 等权与 PE/PB 一致显示"—")
     roe: mvKind ? row[`roe_${state.roeAlgo}_${state.profitBasis}_${mvKind}`] : undefined, // ROE 随加权方式切换市值口径 + "ROE算法"/"净利润口径"两下拉(等权无值)
-    div: mvKind ? row[`div_${state.divBasis}_${mvKind}`] : undefined, // 回报率(股息率分量)随加权方式切换市值口径 + "回报率口径"下拉(等权无值)
+    div: mvKind ? row[`div_${state.divBasis}_${mvKind}`] : undefined, // 回报率(股息率分量)随加权方式切换市值口径 + "股东回报率口径"下拉(等权无值)
   }));
   sortRows(rows, state.mainSort);
   rows.forEach((row, index) => {

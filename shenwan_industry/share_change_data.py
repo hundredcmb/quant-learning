@@ -16,7 +16,9 @@
   3 次/秒档约 2 分钟, 一次性)
 - 事件结构: {ts_code: [{"d": 交易日, "p": 前股本, "n": 新股本(万股), "x": 当日收盘(元)}]}
   (按日期升序)。x 缺失(数据行 NaN)的事件保留但金额计零(防御, 实测未见)
-- 注销金额(TTM 窗口口径, 供"TTM估算股息+注销率"):
+- 注销金额(TTM 窗口口径, 供"TTM估算股息+注销率"[est_bb]与"静态股息+注销率"[static_bb]
+  两个合并口径——**共用同一份金额**, static_bb 的注销窗口未对齐静态口径的锚财年是有意取舍,
+  见 docs/financial_indicators.md 第 7.7 节):
   * **窗口与 TTM 净利润严格一致**(market_data.get_ts_code_to_ttm_window): 标准式 =
     (去年同季期末, 最新报告期期末], 逐股 PIT(含业绩快报提前)、长度恒 12 个月、随报告期披露
     整体右移——期内新注销最迟约 4 个月后随窗口右移计入, 与 TTM 利润"披露后才进"同一逻辑;
@@ -27,8 +29,9 @@
   * **对称小台阶对剔除**: -X 后 30 自然日内出现 +X(相对差 <0.1%)视为过户回补噪声成对剔除
     (实测美的 20260612 -109.6 万股 / 20260622 +109.6 万股); 小负台阶(激励股折扣价回购注销,
     市价高估约 3 倍)统一按市价估算、金额占比实测 ~3%, 文档注明不单独修正
-  * est_bb 合成语义见 industry_ranking.daily_dividend_yield: 股息分子 + 注销金额同分母相除,
-    注销缺失(无 TTM 窗口=无财报)的股票不产出 est_bb(unknown≠zero, 与股息率三态一致)
+  * 合成语义见 industry_ranking.daily_dividend_yield: 股息分子 + 注销金额同分母相除; 基础口径
+    (est/static)缺失的股票不产出对应合并口径(unknown≠zero, 与股息率三态一致); 无 TTM 窗口
+    (无财报)的股票注销分量按 0 计(合并口径 = 基础口径本身, 是数值)
 """
 
 from __future__ import annotations
@@ -74,7 +77,7 @@ MAX_CANCEL_RATIO = 0.06
 #   直接用公告 amount(比台阶日收盘更准: 茅台精确 30.0 亿 vs 市价口径 27.9 亿; ST能特 5.0
 #   亿 vs 6.3 亿)且**豁免数量级守卫**; 带外的价格视为 amount 字段异常, 回退市价+守卫路径
 # * vol 不匹配(九安 2024 轮 2,922.6 万股分两批注销、美的月度累计口径)→ 不受影响, 走
-#   市价+守卫; 回购公告缓存未就绪时整体跳过交叉验证(增强而非前置, 不降级 est_bb)
+#   市价+守卫; 回购公告缓存未就绪时整体跳过交叉验证(增强而非前置, 不降级 est_bb/static_bb)
 REP_MATCH_TOL = 2e-2
 REP_ZERO_PRICE = 0.1  # 隐含均价(元/股)低于此值判定对赌/激励类(0/1 元注销的均价 ~0.000x)
 REP_PRICE_BAND_LO = 0.1  # 正常回购价格带下限(×台阶日收盘)
@@ -226,7 +229,7 @@ class ShareChangeHistory:
         """缓存是否已完成至少一次成功刷新(snapshot_date 非空)
 
         空缓存(未首刷)与"窗口内无台阶事件"严格区分: 未就绪时 compute_buyback_amount 直接
-        抛错走 est_bb 口径降级(前端"—"), 绝不把"没数据"当"注销为零"——与股息率三态的
+        抛错走 est_bb/static_bb 两口径降级(前端"—"), 绝不把"没数据"当"注销为零"——与股息率三态的
         unknown≠zero 哲学一致
         """
         self._load()
@@ -273,7 +276,7 @@ class RepurchaseHistory:
     未拉过的月份 + **当月总是重拉**(月内公告随时新增, 重拉幂等去重)。进程内单实例经
     MarketDataProvider.repurchase_history 惰性创建, ensure_refresh 幂等加锁; 失败向上抛
     且不落盘。**交叉验证是增强而非前置**: 缓存未就绪时 compute_buyback_amount 跳过验证
-    (不剔除, 维持台阶口径), 不降级 est_bb
+    (不剔除, 维持台阶口径), 不降级 est_bb/static_bb
     """
 
     CACHE_PATH = Path(__file__).resolve().parent / "data" / "repurchase_records.json"
@@ -561,13 +564,13 @@ def compute_buyback_amount(provider, date: datetime) -> tuple[dict[str, float], 
 
     窗口 = 该股归母 TTM 净利润的覆盖时段(market_data.get_ts_code_to_ttm_window, PIT 含业绩
     快报提前、与"TTM估算股息率"的利润源完全同期)——标准式 (去年同季期末, 最新报告期期末],
-    年化兜底左端不限。amount_map 含 0.0(窗口内无注销是数值, est_bb=股息率本身); 无 TTM
-    窗口(无财报)的股票不产出(交由 est_bb 的"仅对 est 有值股票产出"规则显示"—")。
+    年化兜底左端不限。amount_map 含 0.0(窗口内无注销是数值, 合并口径=基础口径本身); 无 TTM
+    窗口(无财报)的股票不产出金额(合并口径侧按 0 计)。供 est_bb/static_bb 两个合并口径共用。
     结果由 provider.get_ts_code_to_buyback_amount 按计算日缓存
     """
     history = provider.share_change_history
     if not history.is_ready():
-        raise RuntimeError("股本台阶缓存未就绪(首刷未完成), est_bb 口径本次降级")
+        raise RuntimeError("股本台阶缓存未就绪(首刷未完成), est_bb/static_bb 口径本次降级")
     stats = {
         "bb_window_stocks": 0,  # 有 TTM 窗口的股票(= 有财报)
         "bb_stocks": 0,  # 窗口内注销金额 > 0 的只数

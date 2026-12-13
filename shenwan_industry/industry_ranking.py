@@ -4,7 +4,8 @@
 - daily_rank_equal_weight / daily_rank_float_weight: 单日榜 (逻辑与原 classification.py 一致, 未改动)
 - run_daily_ranking: 单日榜编排 (拉行情/市值 -> 等权 -> 加权), CLI 与 Web 共用
 - daily_roe: 单日榜行业 ROE(加权平均算法, 四口径整体法 Σ分子/Σ分母, 见 docs/financial_indicators.md 第 6 节)
-- daily_dividend_yield: 单日榜行业股息率(总额法 DPS 双口径整体法 Σ分红总额/Σ总市值, 见第 7 节)
+- daily_dividend_yield: 单日榜行业股息率(总额法 DPS 四口径, 市值权重加权平均 Σ分红总额/Σ总市值, 见第 7 节;
+  双基础口径 est=TTM估算 / static=静态 + 两个注销合并口径 est_bb=est+TTM 窗口注销 / static_bb=static+同一份注销)
 - rank_range: 区间累计涨幅榜, 支持 timings 参数记录各阶段耗时
 - print_timing: 入口脚本用的耗时输出工具 (API 调用计数由 MarketDataProvider 提供)
 
@@ -949,25 +950,28 @@ def daily_dividend_yield(
     cancel_check: CancelCheck | None = None,
     sample_set: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, dict[str, float]]]], dict[str, int]]:
-    """单日榜行业股息率(双口径一次算出): 返回 (levels_by_kind, stats)
+    """单日榜行业股息率(四口径一次算出): 返回 (levels_by_kind, stats)
 
     sample_set: 样本空间过滤(多样本空间档各自调用; None=全池, 在归属解析前跳过非样本股)
 
-    levels_by_kind: {"float"|"total": {basis("est"|"static"|"est_bb"): {"1"|"2"|"3": {index_code: 回报率%}}}}
+    levels_by_kind: {"float"|"total": {basis("est"|"static"|"est_bb"|"static_bb"): {"1"|"2"|"3": {index_code: 回报率%}}}}
     ——行业值 = **按当日市值权重的加权平均**(指数按什么权重分配成分股、指标就用
     什么权重): total = Σ(DPS×总股本)÷Σ总市值(数学上恒等于个股总市值股息率的市值加权平均,
     即原整体法)、float = Σ(DPS×自由流通股本)÷Σ自由流通市值(自由流通盘的现金回报, 系统性
     高于 total 口径); 等权模式无市值权重、前端与 PE/PB 一致显示"—"。
-    **est_bb = est + TTM 窗口注销分量**(折每股后与 DPS 同量纲, 金额层相加再除同一分母;
-    窗口/台阶法见 market_data.get_ts_code_to_buyback_amount, 台阶缓存未就绪时该口径整体
-    降级不产出)。
+    **est_bb = est + TTM 窗口注销分量、static_bb = static + 同一份注销分量**(折每股后与 DPS
+    同量纲, 金额层相加再除同一分母; 窗口/台阶法见 market_data.get_ts_code_to_buyback_amount;
+    static_bb 的注销窗口未对齐静态口径的锚财年, 是有意取舍, 见 docs/financial_indicators.md
+    第 7.7 节; 台阶缓存未就绪时两个合并口径整体降级不产出)。逐股恒等: static_bb − est_bb ≡
+    static − est(两只基础口径都有值的股票)。
     与子表每股口径(DPS/close)自洽(加权平均的权重与分母同源)。
     DPS 见 market_data.get_ts_code_to_dividend_dps(总额法/锚定/完整性三态/兜底规则);
     DPS 键缺失(无数据)的股票剔除并计入 pool_no_value——**DPS=0(齐备零分红)是数值, 正常参与
     加权**(非分红股摊薄行业股息率, 属语义本身); 对应市值口径/收盘价缺失剔除并计入 pool_no_mv
     (float 口径的自由流通股本 = 自由流通市值÷收盘价, 停牌无 close 时仅缺 float 口径)。
     stats: 数据层键(stocks_total/static/static_zero/static_fallback/est/est_zero/est_realized/
-    no_anchor/no_profit/no_share) 叠加 pool_no_value / pool_no_mv
+    no_anchor/no_profit/no_share)叠加注销分量 bb_* 键(两个合并口径共用一份, 见 share_change_data.
+    compute_buyback_amount)、pool_no_value / pool_no_mv
     """
     if not tree.root.children:
         raise RuntimeError("请先构建行业树结构")
@@ -990,19 +994,26 @@ def daily_dividend_yield(
     close_map = market_data.get_ts_code_to_close(date)
     share_map = market_data.get_ts_code_to_total_share(date)  # 万股(总股本, total 口径分子)
 
-    # 注销分量 → est_bb("TTM估算股息+注销率"): TTM 窗口台阶法注销金额(万元)÷当前总股本(万股)
-    # = 元/股, 与 DPS 同量纲、聚合公式零特例; est 缺失(unknown)的股票不产出 est_bb(unknown≠zero,
-    # 与股息率三态一致), 窗口内无注销(金额 0)是数值(= 股息率本身); 台阶缓存未就绪/计算失败 →
-    # 本次无该口径(仅 est/static, 前端 est_bb 显示"—"), 不连坐两基础口径
+    # 注销分量 → est_bb("TTM估算股息+注销率") 与 static_bb("静态股息+注销率"): 同一份 TTM 窗口台阶法
+    # 注销金额(万元)÷当前总股本(万股) = 元/股, 与 DPS 同量纲、聚合公式零特例。基础口径缺失(unknown)
+    # 的股票不产出合并口径(unknown≠zero, 与股息率三态一致), 窗口内无注销/无 TTM 窗口(金额 0)是数值
+    # (= 基础口径本身); 台阶缓存未就绪/计算失败 → 本次无两个合并口径(仅 est/static, 前端显示"—"),
+    # 不连坐两基础口径。static_bb 的注销窗口未对齐静态口径的锚财年——有意取舍, 见
+    # docs/financial_indicators.md 第 7.7 节
     try:
         bb_map, bb_stats = market_data.get_ts_code_to_buyback_amount(date)
-        dps_maps["est_bb"] = {
-            ts_code: dps + (bb_map.get(ts_code, 0.0) / share_wan if (share_wan := share_map.get(ts_code)) else 0.0)
-            for ts_code, dps in est_map.items()
-        }
+
+        def _plus_bb(dps_map: dict[str, float]) -> dict[str, float]:
+            return {
+                ts_code: dps + (bb_map.get(ts_code, 0.0) / share_wan if (share_wan := share_map.get(ts_code)) else 0.0)
+                for ts_code, dps in dps_map.items()
+            }
+
+        dps_maps["est_bb"] = _plus_bb(est_map)
+        dps_maps["static_bb"] = _plus_bb(static_map)
         stats = {**stats, **bb_stats}
-    except Exception as err:  # noqa: BLE001 - est_bb 口径降级不影响 est/static
-        logger.warning(f"注销分量(est_bb) 计算失败, 本次无该口径: {err!r}")
+    except Exception as err:  # noqa: BLE001 - 两个合并口径降级不影响 est/static
+        logger.warning(f"注销分量(est_bb/static_bb) 计算失败, 本次无该口径: {err!r}")
     pct_map = market_data.get_ts_code_to_pct_chg(date)
     stock_pool: set[str] = set(pct_map) | set(tree.all_member_codes)
     tree.filter_stock_pool(
@@ -1143,7 +1154,7 @@ def start_metric_prefetch(
     (compute_fin_metric_suite) join 命中。返回 (fina 线程, fina 墙时 dict[键 "secs"],
     分红线程, 分红异常转存列表, 台阶线程, 台阶异常转存列表)——分红/台阶线程异常不直接抛
     (存列表, 由 suite 的股息率阶段 join 处理: 分红异常重抛走股息率整列降级, 台阶异常仅
-    est_bb 口径降级、est/static 不连坐)
+    est_bb/static_bb 两个合并口径降级、est/static 不连坐)
     div_status: 可选 RefreshStatus——分红刷新的子进度(探测/重拉)由刷新线程写入, 传给
     compute_fin_metric_suite 后在等待期间透出到进度条; 不传则行为同前(裸 join)
     """
@@ -1174,13 +1185,13 @@ def start_metric_prefetch(
             action = market_data.share_change_history.ensure_refresh(cancel_check=cancel_check)
             # 回购公告缓存(对赌 1 元/0 元注销的 vol 交叉验证)同线程串行刷新: 按月拉取请求量
             # 极小(首刷 24 个月 24 次/增量 1~2 次); 失败独立捕获——交叉验证是增强而非前置,
-            # 仅跳过验证(est_bb 维持台阶口径), 不连坐台阶缓存
+            # 仅跳过验证(est_bb/static_bb 维持台阶口径), 不连坐台阶缓存
             try:
                 action += "; 回购公告 " + market_data.repurchase_history.ensure_refresh(cancel_check=cancel_check)
             except Exception as rep_err:  # noqa: BLE001 - 交叉验证降级, 台阶不受影响
                 logger.warning(f"回购公告缓存刷新失败(跳过对赌交叉验证): {rep_err!r}")
             logger.info(f"股本台阶缓存刷新: {action} ({time.perf_counter() - _w0:.1f}s)")
-        except Exception as err:  # noqa: BLE001 - 线程异常转存, suite 的 est_bb 阶段降级
+        except Exception as err:  # noqa: BLE001 - 线程异常转存, suite 的合并口径阶段降级
             share_exc.append(err)
 
     fina_thread = threading.Thread(target=_warm_fina, daemon=True)
@@ -1209,7 +1220,7 @@ def compute_fin_metric_suite(
     sample_sets: dict[str, set[str] | None] | None = None,
     div_status: RefreshStatus | None = None,
 ) -> dict[str, Any]:
-    """单日时点财务指标全套一次算出(PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率双口径)
+    """单日时点财务指标全套一次算出(PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率四口径)
 
     **单日榜(date=查询日)与区间链式榜(date=区间末交易日, "区间末时点值"口径)共用同一编排**,
     避免两套实现漂移: 涨幅=区间累计、指标=区间末收盘快照(与指数公司估值表"最新收盘日"口径
@@ -1359,11 +1370,12 @@ def compute_fin_metric_suite(
             }
     _mode += progress_step
 
-    # 股息率/回报率(总额法 DPS 三口径一次算出: est=TTM估算股息率/Web 默认 + static=静态股息率 +
-    # est_bb=TTM估算股息+注销率[台阶法注销分量]): **按当日市值权重的加权平均**(free/total 两口径
-    # 随加权方式切换、等权显示"—"); 失败时报错降级为空 levels; 分红刷新线程异常在此重抛(首刷失败/
-    # 网络错误走股息率整列降级; JobCancelled 经下方 return 前的末段兜底补抛); 台阶刷新线程仅 join
-    # (异常由 daily_dividend_yield 内的 est_bb try 捕获降级该口径, est/static 不连坐)
+    # 股息率/回报率(总额法 DPS 四口径一次算出: est=TTM估算股息率/Web 默认 + static=静态股息率 +
+    # est_bb=TTM估算股息+注销率 / static_bb=静态股息+注销率[共用同一份台阶法注销分量]): **按当日市值权重
+    # 的加权平均**(free/total 两口径随加权方式切换、等权显示"—"); 失败时报错降级为空 levels; 分红刷新
+    # 线程异常在此重抛(首刷失败/网络错误走股息率整列降级; JobCancelled 经下方 return 前的末段兜底
+    # 补抛); 台阶刷新线程仅 join(异常由 daily_dividend_yield 内的合并口径 try 捕获降级该两口径,
+    # est/static 不连坐)
     _notify_stage(_mode, "计算行业股息率")
     for key in keys:
         d_timings: dict[str, float] = {}
@@ -1433,10 +1445,11 @@ def run_daily_ranking(
     随"净利润口径"下拉切换, 键缺失=无数据/降级); **"roe_waa_{basis}" 为 {"value":
     {"1"|"2"|"3": {index_code: ROE%}}, "stats": {...}}**(ROE 加权平均算法四口径一次算出
     (daily_roe), 无市值维度、等权模式也显示、随"净利润口径"下拉切换, 键缺失=无数据/降级/
-    无参与股票); **"div_yield" 为 {"value": {"est"|"static": {"1"|"2"|"3": {index_code:
-    股息率%}}}, "stats": {...}}**(股息率双口径一次算出(daily_dividend_yield), est=TTM估算股息率
-    [Web 默认]/static=静态股息率, 无 free/total 双市值维度、等权模式也显示、随"回报率口径"下拉
-    切换, 键缺失=无数据/降级/无参与股票); None=亏损/资不抵债(仅 PE/PB)、键缺失=无数据/降级;
+    无参与股票); **"div_yield" 为 {"float"|"total": {"est"|"static"|"est_bb"|"static_bb": {"1"|"2"|"3":
+    {index_code: 回报率%}}}, "stats": {...}}**(股息率四口径一次算出(daily_dividend_yield): est=TTM估算
+    股息率[Web 默认]/static=静态股息率, est_bb/static_bb=对应基础口径+同一份 TTM 窗口注销分量; **市值
+    权重加权平均双口径**随加权方式切换[等权显示"—"]、另随"股东回报率口径"下拉切换, 键缺失=无数据/
+    降级/无参与股票); None=亏损/资不抵债(仅 PE/PB)、键缺失=无数据/降级;
     口径见 daily_valuation_metric / daily_pe / daily_pb / daily_profit_growth / daily_roe /
     daily_dividend_yield;
     财务接口失败时
@@ -1448,7 +1461,7 @@ def run_daily_ranking(
     total_tr_resolve / fina_fetch(fina+balancesheet+express 三池并行总墙时, 含增长基期串行补拉) /
     pe_compute / pe_dynamic_compute / pe_deduct_compute / pe_deduct_dynamic_compute / pb_compute /
     growth_compute / growth_dynamic_compute / growth_deduct_compute / growth_deduct_dynamic_compute /
-    roe_compute(ROE 四口径一次) / div_yield_compute(股息率双口径一次)
+    roe_compute(ROE 四口径一次) / div_yield_compute(股息率四口径一次)
     progress_callback: 可选 (0~100, 阶段说明, 阶段名), 阶段名用于 Web 前端展示
     入口闸门(2026-08-31 新增): 查询日期须为已发布行情的交易日——未来日期/当日未到
     SAME_DAY_CUTOFF_HOUR/周末节假日直接报错(见 _assert_date_not_future/_assert_trading_day),
@@ -1583,7 +1596,7 @@ def run_daily_ranking(
     timings["total_tr_fallback"] = tw_tr_timings.get("mv_fallback", 0.0)
     timings["total_tr_resolve"] = tw_tr_timings.get("mv_resolve", 0.0)
 
-    # 财务指标全套(PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率双口径)一次算出: 公共编排
+    # 财务指标全套(PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率四口径)一次算出: 公共编排
     # 与区间链式榜共用(compute_fin_metric_suite), 键结构/降级/末段取消兜底见其 docstring
     valuation = compute_fin_metric_suite(
         tree,
@@ -1978,7 +1991,7 @@ def rank_range_chain(
     返回 (等权·价格, 等权·全收益, 自由流通·价格, 自由流通·全收益, 总市值·价格, 总市值·全收益),
     每项为 (L1, L2, L3) 榜单。
     valuation_out: 传入非 None dict 时, 追加计算**区间末交易日时点值**的财务指标全套
-    (PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率双口径, 与单日榜同一公共编排
+    (PE 四口径/PB/净利润同比四口径/ROE 四口径/股息率四口径, 与单日榜同一公共编排
     compute_fin_metric_suite)并写入该 dict(键结构与 run_daily_ranking 的 valuation 一致,
     调用方可硬下标; Web 链式区间榜由此携带财务列——涨幅=区间累计、指标=区间末收盘快照,
     与指数公司估值表"最新收盘日"口径一致); None 则完全不算(静态版/对照场景)。

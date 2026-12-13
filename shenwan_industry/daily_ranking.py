@@ -97,7 +97,7 @@ if __name__ == "__main__":
                           ("净利润同比(扣非-TTM)聚合计算", timings.get("growth_deduct_compute", 0.0)),
                           ("净利润同比(扣非-动态)聚合计算", timings.get("growth_deduct_dynamic_compute", 0.0)),
                           ("ROE(加权平均, 四口径一次)聚合计算", timings.get("roe_compute", 0.0)),
-                          ("股息率(双口径一次)聚合计算", timings.get("div_yield_compute", 0.0))]),
+                          ("股息率(四口径一次)聚合计算", timings.get("div_yield_compute", 0.0))]),
             ("排行计算", [
                 ("等权计算(两种口径)", timings["equal_compute"] + timings.get("equal_tr_compute", 0.0)),
                 ("停牌市值回退", timings["float_fallback"] + timings.get("total_fallback", 0.0) + timings.get("total_tr_fallback", 0.0)),
@@ -155,13 +155,13 @@ if __name__ == "__main__":
         )
         if "bb_stocks" in div_stats:
             print(
-                f"回报率(注销分量/est_bb)统计: TTM窗口有注销 {div_stats.get('bb_stocks', 0)} 只 "
+                f"回报率(注销分量/est_bb·static_bb)统计: TTM窗口有注销 {div_stats.get('bb_stocks', 0)} 只 "
                 f"(计入负台阶 {div_stats.get('bb_events', 0)} 笔, 合计金额 {div_stats.get('bb_amount_wan_total', 0.0) / 1e4:,.1f} 亿元), "
                 f"有窗口股票 {div_stats.get('bb_window_stocks', 0)} 只, 有事件无财报 {div_stats.get('bb_no_window', 0)} 只, "
                 f"数量级守卫剔除 {div_stats.get('bb_large_skipped', 0)} 笔(无价格证据且占比>6%), "
                 f"对赌匹配剔除 {div_stats.get('bb_vam_skipped', 0)} 笔(vol 匹配且均价≈0), "
                 f"{div_stats.get('bb_amount_from_buyback', 0)} 笔用公告金额; "
-                f"键缺失 = 台阶缓存未就绪, est_bb 口径本次降级"
+                f"键缺失 = 台阶缓存未就绪, est_bb/static_bb 两口径本次降级"
             )
 
     rank_results = [(), (l1_rank_list_ew, l1_rank_list_ewtr, l1_rank_list_fw, l1_rank_list_fr, l1_rank_list_tw, l1_rank_list_twr), (l2_rank_list_ew, l2_rank_list_ewtr, l2_rank_list_fw, l2_rank_list_fr, l2_rank_list_tw, l2_rank_list_twr), (l3_rank_list_ew, l3_rank_list_ewtr, l3_rank_list_fw, l3_rank_list_fr, l3_rank_list_tw, l3_rank_list_twr)]
