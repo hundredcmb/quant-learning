@@ -3,11 +3,13 @@
 
 首次使用"TTM估算股息+注销率"(est_bb)/"静态股息+注销率"(static_bb)口径前先运行一次(全市场按交易日
 回填 18.5 个月快照, 约 370 个请求、3 次/秒档约 2 分钟, 一次性); 此后单日榜/Web 会自动增量刷新
-(逐交易日链式 diff), 本脚本用于手动补数/体检/验证, 日常无需运行。
+(逐交易日链式 diff), 本脚本用于手动补数/体检/验证, 日常无需运行。增量刷新遇到取不到数据的
+交易日(当日未收盘出数)会跳过、快照日不推进, 下次运行重试; 载入"快照为空"的坏缓存(旧版在
+交易日开盘前刷新被清空的遗留状态)会自动全量重建修复事件链。
 
 用法(在仓库根目录):
     .venv/bin/python -m shenwan_industry.share_change_cache            # 增量刷新+统计
-    .venv/bin/python -m shenwan_industry.share_change_cache --full     # 强制全量重建
+    .venv/bin/python -m shenwan_industry.share_change_cache --full     # 强制全量重建(丢弃已有事件, 回填全窗口)
     .venv/bin/python -m shenwan_industry.share_change_cache --check 600519.SH 000333.SZ
                                                                         # 抽查个股台阶事件与注销金额
 """
@@ -22,11 +24,11 @@ from pathlib import Path
 import tushare as ts
 
 try:
-    from .share_change_data import CACHE_PATH, _negative_amount_wan
+    from .share_change_data import CACHE_PATH, RETENTION_DAYS, _negative_amount_wan
     from .industry_tree import ShenWanIndustryTree
     from .market_data import MarketDataProvider
 except ImportError:
-    from share_change_data import CACHE_PATH, _negative_amount_wan
+    from share_change_data import CACHE_PATH, RETENTION_DAYS, _negative_amount_wan
     from industry_tree import ShenWanIndustryTree
     from market_data import MarketDataProvider
 
@@ -61,10 +63,10 @@ if __name__ == "__main__":
     history = provider.share_change_history
 
     if args.full:
-        # 强制全量: 丢弃内存进度, 文件不存在即回填全窗口
-        history.snapshot_date = None
-        history._snapshot = {}
-        history._backfill_start = None
+        # 强制全量: 丢弃内存快照与已有事件, 下次刷新回填全窗口(须先 _load 再清且连事件一起清, 见
+        # reset_for_full_rebuild——旧写法在 _load 之前清快照日, 被 ensure_refresh 开头的 _load 读回,
+        # 实际仍走增量, --full 形同失效)
+        history.reset_for_full_rebuild()
         logger.info("强制全量重建(回填 18.5 个月快照, 约 370 个请求)...")
     action = history.ensure_refresh()
     rep = provider.repurchase_history
@@ -78,6 +80,7 @@ if __name__ == "__main__":
     print(f"有事件股票: {summary['stocks_with_events']} 只 (负台阶 {summary['events_negative']} / 全部 {summary['events_total']})")
     print(f"事件按年分布: {summary['events_by_year']}")
     print(f"快照日: {summary['snapshot_date']} (覆盖 {summary['snapshot_stocks']} 只)")
+    print(f"事件覆盖起点: {history.coverage_start} (首刷起点 {summary['backfill_start']} 与今天-{RETENTION_DAYS} 天取较晚者, 供历史回看告警)")
     print(f"回购公告缓存: {rep_summary['stocks']} 只 / {rep_summary['records_total']} 条 (已拉 {rep_summary['months_done']} 个月, 最早 {rep_summary['earliest_month']})")
 
     if args.check:

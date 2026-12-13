@@ -1,7 +1,7 @@
 """
 股本台阶数据层与回购注销金额计算 (ShareChangeHistory + compute_buyback_amount)
 
-- 台阶法(实测见 docs/financial_indicators.md 第 7.5 节): **总股本逐日 diff 找负台阶 = 回购注销**。
+- 台阶法(实测见 docs/financial_indicators.md 第 7.6 节): **总股本逐日 diff 找负台阶 = 回购注销**。
   Tushare 无回购注销专用接口(repurchase 仅覆盖回购买入、不分注销/库存股), 股本登记数据是
   注销的唯一权威事实源——只统计负台阶(注销), 正台阶(送转/增发/转债转股/激励行权)只识别不
   归因、不干扰负台阶(实测美的 2024~2026: 首尾净变化 +5.9 亿股完全掩盖 -1.77 亿注销, 逐台阶
@@ -13,7 +13,9 @@
   零重复请求、历史交易日零网络; 每个交易日与前一日快照 diff, 只落盘变化行(全市场日均有
   变化的股票约几百只, 18 个月事件数万条、文件几 MB)。增量 = (snapshot_date, today]
   逐交易日补拉链式 diff; 首刷回填 RETENTION_DAYS 窗口内全部交易日(约 370 个请求,
-  3 次/秒档约 2 分钟, 一次性)
+  3 次/秒档约 2 分钟, 一次性)。**取不到数据的交易日跳过**(当日未收盘出数/数据源缺日: 基准
+  快照与快照日均不推进, 下次运行重试); 快照为空的坏缓存(旧版在交易日开盘前刷新被清空的
+  遗留状态)载入后自动全量重建, 见 ShareChangeHistory.ensure_refresh
 - 事件结构: {ts_code: [{"d": 交易日, "p": 前股本, "n": 新股本(万股), "x": 当日收盘(元)}]}
   (按日期升序)。x 缺失(数据行 NaN)的事件保留但金额计零(防御, 实测未见)
 - 注销金额(TTM 窗口口径, 供"TTM估算股息+注销率"[est_bb]与"静态股息+注销率"[static_bb]
@@ -26,8 +28,9 @@
   * 金额 = Σ(负台阶量 × 台阶日收盘), 单位万元(万股×元); 价格口径实测误差: 台阶日收盘
     茅台 -6.9% / 回购期 VWAP +2.8%(台阶日收盘偏低是"注销登记日常处回购期末"的随机时点
     效应, 全市场批量取台阶日收盘零额外请求, 单股精确核对用 share_change_cache --check)
-  * **对称小台阶对剔除**: -X 后 30 自然日内出现 +X(相对差 <0.1%)视为过户回补噪声成对剔除
-    (实测美的 20260612 -109.6 万股 / 20260622 +109.6 万股); 小负台阶(激励股折扣价回购注销,
+  * **对称对冲剔除**(HEDGE_WINDOW_DAYS / HEDGE_REL_TOL, 2026-08-30 定稿): -X 后 90 自然日内出现
+    +X(相对差 ≤2%)视为数据源口径跳变/过户回补噪声成对剔除(实测美的 20260612 -109.6 万股 /
+    20260622 +109.6 万股等四例); 小负台阶(激励股折扣价回购注销,
     市价高估约 3 倍)统一按市价估算、金额占比实测 ~3%, 文档注明不单独修正
   * 合成语义见 industry_ranking.daily_dividend_yield: 股息分子 + 注销金额同分母相除; 基础口径
     (est/static)缺失的股票不产出对应合并口径(unknown≠zero, 与股息率三态一致); 无 TTM 窗口
@@ -53,6 +56,10 @@ CACHE_VERSION = 1
 # 快照/事件保留下限(自然日): TTM 窗口左端最早 = D-16 个月(披露滞后最多 4 个月 + 12 个月窗口),
 # 18.5 个月留裕量; 更早事件(超长停披股的标准式窗口)被裁、该股按窗口内可得事件计算
 RETENTION_DAYS = 560
+# 典型 TTM 窗口左端距查询日的天数(披露滞后最多 4 个月 + 12 个月窗口 = 16 个月): 历史回看覆盖
+# 告警用它估算"窗口左端最早常态"; RETENTION_DAYS 在其外多留的 (RETENTION_DAYS - 本值) 天即
+# 典型窗口完整的最大回看深度
+TTM_WINDOW_LOOKBACK_DAYS = 490
 # 对称对冲窗口(自然日)与相对容差: -X 后该窗口内出现 +X(相对差 ≤ 容差)即视为数据源口径
 # 跳变/过户回补成对剔除——实测四例全覆盖: 美的 20260612/-109.63 ↔ 0622/+109.63(同日级)；
 # 百济神州 20250807/-11,060.4 ↔ 0915/+11,142.1(39 天, 差 0.74%)、20251107/-10,242.3 ↔
@@ -88,8 +95,8 @@ class ShareChangeHistory:
     """全市场总股本台阶事件持久缓存: 文件加载 + 首刷/增量刷新 + 每股事件读取
 
     进程内单实例(经 MarketDataProvider.share_change_history 惰性创建); ensure_refresh 幂等,
-    内部加锁防重入(预热线程与主线程并发调用时只刷一次)。失败向上抛且不落盘(下次运行重试
-    同窗口), 内存进度丢弃安全——事件由快照链式 diff 派生, 重拉幂等
+    内部加锁防重入(预热线程与主线程并发调用时只刷一次)。失败/取消向上抛且不落盘、内存不变
+    (新增事件/快照日/快照/首刷起点整段取数成功后才替换), 同进程重跑同窗口幂等
     """
 
     def __init__(self, provider) -> None:
@@ -138,7 +145,7 @@ class ShareChangeHistory:
 
         经 provider.daily_basic_rows 取全市场原始行(内存 → SQLite data/market.db → 网络
         三级查找), 与市值拉取共享同一份数据零重复请求; 空结果(未出数/节假日)返回空 dict,
-        由调用方按原语义处理
+        由 ensure_refresh 跳过该日
         """
         day_dt = datetime.strptime(day_str, "%Y%m%d")
         rows = self._provider.daily_basic_rows(day_dt)
@@ -154,13 +161,31 @@ class ShareChangeHistory:
     def ensure_refresh(self, cancel_check=None) -> str:
         """确保台阶事件覆盖到今天, 幂等加锁: 首刷(回填 RETENTION_DAYS) / 增量(逐交易日链式 diff)
 
-        - **首刷**(无缓存/快照日缺失): 回填 [today-RETENTION_DAYS, today] 全部交易日, 链式
-          diff 前一日快照落事件, 末日本身也入快照(供后续增量衔接)
+        - **首刷**(无缓存/快照日缺失/快照为空): 回填 [today-RETENTION_DAYS, today] 全部交易日,
+          链式 diff 前一日快照落事件, 最后一个**取到数据**的日子入快照(供后续增量衔接)
         - **增量**: (snapshot_date, today] 逐交易日 diff; 逐日链式保证跳过中间任何天数都不断链
-        返回动作说明; 失败向上抛(由调用方降级), 不落盘不推进 snapshot_date
+        - **空结果日跳过(2026-12-14 修)**: 某交易日 daily_basic 无行(当日未收盘出数/数据源缺日)
+          时**基准快照保持为上一个有数据的日子、快照日不推进**, 下次运行重试同一天。旧实现让空
+          结果覆盖基准快照并把快照日推进到当天: 当日行情发布后再来判"已最新"不再 diff, 恢复后
+          首个有数据日又只用于重建基准——交易日当天开盘前跑一次查询即丢两日事件(实测
+          20260831~0901 两日零事件、已提交缓存的快照即为空)
+        - **坏快照自愈**: 载入的缓存若"快照日非空但快照为空"(上述旧缺陷的遗留状态), 按无缓存
+          全量重建——顺带补回保留窗口内丢失的事件
+        - **整段成功才改内存状态**(2026-12-14 修): 新事件先攒在局部变量, 全部交易日取完才并入
+          _events 并替换快照日/快照/首刷起点。旧实现边取边往 _events 追加, 中途失败/取消(如
+          Web 取消任务)留下半截事件, 同进程重跑同窗口再追加一遍——重复事件使负台阶金额翻倍并随
+          下次成功落盘
+        返回动作说明; 失败向上抛(由调用方降级), 不落盘、内存不变; 窗口内没有任何取到
+        数据的日子(如增量只剩今天且未出数)同样不落盘
         """
         with self._lock:
             self._load()
+            if self.snapshot_date and not self._snapshot:
+                logger.warning(
+                    f"台阶缓存快照为空(快照日 {self.snapshot_date}; 旧版在当日行情未发布时刷新被清空), "
+                    "按无缓存全量重建以修复事件链"
+                )
+                self.reset_for_full_rebuild()
             today_str = datetime.now().strftime("%Y%m%d")
             if self.snapshot_date and self.snapshot_date >= today_str:
                 return "up-to-date"
@@ -172,58 +197,105 @@ class ShareChangeHistory:
                 start_str = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y%m%d")
                 base_snapshot = {}
                 action = "full-backfill"
-                self._backfill_start_pending = True
             days = self._provider.get_trading_days(start_str, today_str)
             if action == "incremental":
                 # 增量从快照日**之后**的交易日开始(快照日本身已 diff 过, 重跑防重复事件)
                 days = [d for d in days if d > self.snapshot_date]
             if not days:
                 return "up-to-date"
-            if getattr(self, "_backfill_start_pending", False):
-                self._backfill_start = days[0]
-                self._backfill_start_pending = False
             new_events = 0
+            first_data_day: str | None = None  # 窗口内首个取到数据的交易日: 全量回填时记为首刷起点
+            last_data_day: str | None = None  # 最后一个取到数据的交易日: 快照日只推进到它
+            skipped: list[str] = []  # 取不到数据的交易日(当日未出数/数据源缺日)
+            pending: dict[str, list[dict]] = {}  # 本次新增事件: 整段成功后才并入 _events
             for day in days:
                 if cancel_check is not None:
                     cancel_check()
-                if not base_snapshot:
-                    shares, closes = self._fetch_day_with_close(day)
-                    # 窗口首日只建基准快照(无前日可 diff)
-                    base_snapshot = shares
-                    continue
                 shares, closes = self._fetch_day_with_close(day)
-                for ts_code, new_share in shares.items():
-                    prev = base_snapshot.get(ts_code)
-                    if prev is not None and prev != new_share:
-                        self._events.setdefault(ts_code, []).append(
-                            {
-                                "d": day,
-                                "p": prev,
-                                "n": new_share,
-                                "x": closes.get(ts_code),
-                            }
-                        )
-                        new_events += 1
+                if not shares:
+                    # 空结果绝不覆盖基准快照: 否则当日与其后首个有数据日的 diff 都会丢
+                    skipped.append(day)
+                    continue
+                if base_snapshot:
+                    for ts_code, new_share in shares.items():
+                        prev = base_snapshot.get(ts_code)
+                        if prev is not None and prev != new_share:
+                            pending.setdefault(ts_code, []).append(
+                                {
+                                    "d": day,
+                                    "p": prev,
+                                    "n": new_share,
+                                    "x": closes.get(ts_code),
+                                }
+                            )
+                            new_events += 1
+                # 基准快照为空(全量回填的首个有数据日)时只建基准、无前日可 diff
+                if first_data_day is None:
+                    first_data_day = day
                 base_snapshot = shares
+                last_data_day = day
+            if last_data_day is None:
+                # 窗口内没有任何取到数据的日子(增量只剩今天且行情未出数等): 不落盘、快照日不推进
+                return f"no-data(跳过{len(skipped)}个未出数交易日)"
+            # 整段成功后才改内存状态(事件/首刷起点/快照日/快照): 直接往 _events 追加的话, 中途
+            # 失败/取消会留下半截事件, 同进程重跑同窗口时再追加一遍——重复事件使负台阶金额翻倍
+            # 并随下次成功落盘(2026-12-14 修)
+            for ts_code, evs in pending.items():
+                self._events.setdefault(ts_code, []).extend(evs)
+            if action == "full-backfill":
+                self._backfill_start = first_data_day
             # 裁剪过期事件(保留窗口外的老事件无收益, 控制体积)
             floor = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y%m%d")
             removed = 0
+            emptied: list[str] = []
             for ts_code, evs in self._events.items():
                 keep = [e for e in evs if e["d"] >= floor]
                 removed += len(evs) - len(keep)
-                self._events[ts_code] = keep
-            self.snapshot_date = days[-1]
+                if keep:
+                    self._events[ts_code] = keep
+                else:
+                    emptied.append(ts_code)
+            for ts_code in emptied:
+                # 窗口内已无事件的股票不留空列表: 否则"有事件股票"统计虚高(2026-12-14 实测旧缓存 159 只空壳)
+                del self._events[ts_code]
+            self.snapshot_date = last_data_day
             self._snapshot = base_snapshot
             self._save()
-            return f"{action} {days[0]}~{days[-1]} 共{len(days)}个交易日 新增事件{new_events}条 裁剪过期{removed}条"
+            note = f", 跳过未出数日 {len(skipped)} 个" if skipped else ""
+            return (
+                f"{action} {days[0]}~{last_data_day} 共{len(days) - len(skipped)}个交易日 "
+                f"新增事件{new_events}条 裁剪过期{removed}条{note}"
+            )
+
+    def reset_for_full_rebuild(self) -> None:
+        """丢弃内存中的快照/事件/首刷起点, 下次 ensure_refresh 按无缓存全量重建
+
+        先 _load() 再清: 不先加载的话 ensure_refresh 开头的 _load 会把文件状态读回来, 使重置
+        失效(旧版 share_change_cache --full 即因此不生效, 实际仍走增量)。**必须连事件一起清**:
+        全量回填会从头逐日 diff, 旧事件不清会被原样保留并与新 diff 出的事件重复计入
+        """
+        self._load()
+        self._events = {}
+        self._snapshot = {}
+        self.snapshot_date = None
+        self._backfill_start = None
 
     # ---------- 读取 ----------
 
     @property
     def coverage_start(self) -> str | None:
-        """事件表实际覆盖的最早交易日(首刷窗口起点; None=未首刷)——供历史回看边界告警"""
+        """事件表实际覆盖的最早日期(None=未首刷)——供历史回看边界告警
+
+        取首刷起点与滚动裁剪下限(今天-RETENTION_DAYS)的**较晚者**: ensure_refresh 每次刷新都把
+        早于下限的事件裁掉, 但 _backfill_start 停在首刷当天不再变——只看首刷起点会把早已裁掉的
+        日子当成已覆盖, 缓存越老告警越晚(2026-12-14 实测: 首刷 20250217 vs 实际最早事件
+        20250603, 20260622~20261005 的查询日窗口被裁却不告警)
+        """
         self._load()
-        return self._backfill_start
+        if self._backfill_start is None:
+            return None
+        floor = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y%m%d")
+        return max(self._backfill_start, floor)
 
     def is_ready(self) -> bool:
         """缓存是否已完成至少一次成功刷新(snapshot_date 非空)
@@ -589,12 +661,14 @@ def compute_buyback_amount(provider, date: datetime) -> tuple[dict[str, float], 
     stats["bb_vam_ready"] = 1 if rep_ready else 0
     coverage = history.coverage_start
     if coverage:
-        typical_left = (date - timedelta(days=490)).strftime("%Y%m%d")  # D-16个月(窗口左端最早常态)
+        typical_left = (date - timedelta(days=TTM_WINDOW_LOOKBACK_DAYS)).strftime("%Y%m%d")  # D-16个月(窗口左端最早常态)
         if typical_left < coverage:
             stats["bb_coverage_limited"] = 1
+            # 典型窗口完整 = 查询日距今天不超过"保留期 - 典型回看深度"(事件按今天-RETENTION_DAYS 滚动裁剪)
+            full_after = (datetime.now() - timedelta(days=RETENTION_DAYS - TTM_WINDOW_LOOKBACK_DAYS)).strftime("%Y%m%d")
             logger.warning(
                 f"{date:%Y%m%d} 查询日较早: 典型 TTM 窗口左端 {typical_left} 早于台阶事件覆盖起点 "
-                f"{coverage}(保留 {RETENTION_DAYS} 天), 注销分量可能低估(对查询日 ≥ 今天−约2.4个月完整)"
+                f"{coverage}(保留 {RETENTION_DAYS} 天), 注销分量可能低估(典型窗口完整的查询日 ≥ {full_after})"
             )
     windows, _window_stats = provider.get_ts_code_to_ttm_window(date)
     stats["bb_window_stocks"] = len(windows)

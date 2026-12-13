@@ -80,6 +80,7 @@ token 保存在项目根目录 `.quant-learning/settings.json`（已 gitignore�
 .venv/bin/python -m shenwan_industry.dividend_cache --full      # 强制全量重建分红缓存（首刷约12分钟）
 .venv/bin/python -m shenwan_industry.dividend_cache --check 600036.SH 600519.SH   # 抽查个股分红事件与双口径股息率
 .venv/bin/python -m shenwan_industry.share_change_cache # 股本台阶缓存增量刷新+体检（est_bb/static_bb 注销分量日常自动增量，无需手动跑）
+.venv/bin/python -m shenwan_industry.share_change_cache --full  # 强制全量重建股本台阶缓存（丢弃已有事件回填 18.5 个月；仅在怀疑事件链有问题时用）
 .venv/bin/python -m shenwan_industry.share_change_cache --check 600519.SH 000333.SZ   # 抽查个股台阶事件与 TTM 窗口注销金额
 .venv/bin/python -m shenwan_industry.cache_commit_guard               # 数据缓存提交前检查：无变化/纯时间戳刷新/有实质变化
 .venv/bin/python -m shenwan_industry.cache_commit_guard --revert-pure # 顺带把纯时间戳刷新恢复为 HEAD（水位下次运行自动重放，数据无损）
